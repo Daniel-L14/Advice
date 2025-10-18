@@ -1,0 +1,752 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Advice Slip App - Daniel Latorre</title>
+    <!-- Carga de Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Carga de React, ReactDOM y Babel -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Fuente Inter para estética -->
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6;
+        }
+    </style>
+</head>
+<body>
+
+<div id="root" class="min-h-screen flex items-center justify-center">
+    <!-- El contenido de React se renderizará aquí -->
+</div>
+
+<script type="text/babel">
+// --- VARIABLES GLOBALES (Necesarias para la compatibilidad con Canvas/Firestore) ---
+// NOTA: Fuera del Canvas, estas variables usarán sus valores predeterminados (default-app-id y config vacía)
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// --- FIREBASE IMPORTS CDN (Usa la versión 11.x compatible con HTML/Browser) ---
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+import { getFirestore, doc, setDoc, deleteDoc, onSnapshot, collection, query } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+// --- INICIO DEL CÓDIGO REACT ---
+
+// Importaciones de iconos
+const { Home, Search, Filter, Heart, Info, Loader, Star, Share2, CornerUpLeft } = lucide;
+
+// Modelo de datos para un consejo
+const defaultAdvice = { id: 0, advice: 'Pulsa el botón de abajo para obtener tu primer consejo.' };
+
+// Clase de utilidad para la API
+class AdviceApi {
+  constructor(baseUrl = 'https://api.adviceslip.com') {
+    this.baseUrl = baseUrl;
+  }
+
+  // Intenta la llamada API con reintento exponencial
+  async fetchWithRetry(url) {
+    for (let i = 0; i < 3; i++) {
+      try {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+        const data = await response.json();
+        // Verifica si la API devolvió un error de "no slips found"
+        if (data.message && data.message.type === 'notice') {
+          return { slips: [] };
+        }
+        return data;
+      } catch (error) {
+        console.error(`Fetch attempt ${i + 1} failed for ${url}:`, error);
+        if (i < 2) {
+          await new Promise(resolve => setTimeout(resolve, Math.pow(2, i) * 1000));
+        } else {
+          throw new Error('Error al conectar con el API de consejos.');
+        }
+      }
+    }
+  }
+
+  // 1. Endpoint: Random Advice
+  async getRandomAdvice() {
+    const data = await this.fetchWithRetry(`${this.baseUrl}/advice`);
+    return data?.slip || defaultAdvice;
+  }
+
+  // 2. Endpoint: Search Advice
+  async searchAdvice(query) {
+    if (!query) return [];
+    const data = await this.fetchWithRetry(`${this.baseUrl}/advice/search/${encodeURIComponent(query)}`);
+    return data?.slips || [];
+  }
+}
+
+const api = new AdviceApi();
+
+// Componente para la notificación temporal (reemplaza alert/confirm)
+const Notification = ({ message, type, onClose }) => (
+  <div
+    className={`fixed bottom-20 left-1/2 transform -translate-x-1/2 p-3 rounded-xl shadow-2xl z-50 transition-opacity duration-300 ${message ? 'opacity-100' : 'opacity-0 pointer-events-none'}
+      ${type === 'success' ? 'bg-green-500 text-white' : 'bg-red-500 text-white'}`}
+    onClick={onClose}
+  >
+    {message}
+  </div>
+);
+
+// --- COMPONENTES DE VISTAS ---
+
+// 1. Detalle/Compartir (Original Function 2: Share)
+const AdviceDetail = ({ advice, isFavorite, onToggleFavorite }) => {
+  const [notification, setNotification] = React.useState('');
+
+  // Función para compartir (copiar al portapapeles) - Objeto compartido
+  const handleShare = () => {
+    // Usar execCommand para compatibilidad en entornos iframe
+    const tempInput = document.createElement('textarea');
+    tempInput.value = `Consejo #${advice.id}: "${advice.advice}"\n(Cortesía de Advice Slip)`;
+    document.body.appendChild(tempInput);
+    tempInput.select();
+    try {
+      document.execCommand('copy');
+      setNotification('¡Consejo copiado al portapapeles!');
+    } catch (err) {
+      setNotification('Error al copiar. Inténtalo manualmente.');
+    }
+    document.body.removeChild(tempInput);
+    setTimeout(() => setNotification(''), 3000);
+  };
+
+  return (
+    <div className="p-4 flex flex-col h-full bg-white rounded-t-2xl shadow-inner overflow-y-auto">
+      <Notification message={notification} type="success" onClose={() => setNotification('')} />
+
+      <div className="flex-grow flex flex-col items-center justify-center p-6 bg-gray-50 rounded-2xl shadow-lg border border-gray-100">
+        <p className="text-sm font-semibold text-indigo-500 mb-2">ID: {advice.id}</p>
+        <p className="text-center text-2xl font-extrabold text-gray-800 leading-relaxed italic">
+          "{advice.advice}"
+        </p>
+      </div>
+
+      <div className="flex justify-around items-center mt-8">
+        <button
+          onClick={onToggleFavorite}
+          className={`flex items-center space-x-2 p-3 rounded-full transition duration-200 shadow-md ${
+            isFavorite
+              ? 'bg-red-500 text-white hover:bg-red-600'
+              : 'bg-white text-gray-700 border border-gray-300 hover:bg-gray-100'
+          }`}
+        >
+          {isFavorite ? <Star fill="white" size={20} /> : <Star size={20} />}
+          <span className="font-medium text-sm hidden sm:inline">{isFavorite ? 'Quitar de Favoritos' : 'Añadir a Favoritos'}</span>
+        </button>
+
+        <button
+          onClick={handleShare}
+          className="flex items-center space-x-2 p-3 bg-indigo-500 text-white rounded-full shadow-lg hover:bg-indigo-600 transition duration-200"
+        >
+          <Share2 size={20} />
+          <span className="font-medium text-sm hidden sm:inline">Compartir Consejo</span>
+        </button>
+      </div>
+    </div>
+  );
+};
+
+// 2. Pestaña Aleatorio (Pestaña Original)
+const RandomTab = ({ db, auth, userId, favorites, setNotification }) => {
+  const [currentAdvice, setCurrentAdvice] = React.useState(defaultAdvice);
+  const [loading, setLoading] = React.useState(false);
+
+  const fetchRandom = async () => {
+    setLoading(true);
+    try {
+      const advice = await api.getRandomAdvice();
+      setCurrentAdvice(advice);
+    } catch (error) {
+      setNotification({ message: error.message, type: 'error' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  React.useEffect(() => {
+    fetchRandom(); // Carga inicial
+  }, []);
+
+  // Lógica de favoritos
+  const isFavorite = favorites.some(fav => fav.id === currentAdvice.id);
+
+  const toggleFavorite = async () => {
+    if (!currentAdvice.id || !db || !userId) {
+        setNotification({ message: 'Error: Servicios de la aplicación no listos.', type: 'error' });
+        return;
+    }
+
+    const favoritesRef = doc(db, 'artifacts', appId, 'users', userId, 'favorites', String(currentAdvice.id));
+
+    try {
+      if (isFavorite) {
+        await deleteDoc(favoritesRef);
+        setNotification({ message: 'Consejo eliminado de favoritos.', type: 'success' });
+      } else {
+        await setDoc(favoritesRef, currentAdvice);
+        setNotification({ message: 'Consejo añadido a favoritos.', type: 'success' });
+      }
+    } catch (error) {
+      setNotification({ message: `Error al actualizar favoritos: ${error.message}`, type: 'error' });
+      console.error(error);
+    }
+  };
+
+  return (
+    <div className="p-4 pt-8 h-full flex flex-col bg-gray-50">
+      <h1 className="text-3xl font-bold text-center text-indigo-700 mb-6">Consejo Aleatorio</h1>
+
+      <div className="flex-grow flex flex-col justify-center items-center">
+        {loading ? (
+          <Loader className="animate-spin text-indigo-500" size={48} />
+        ) : (
+          <AdviceDetail
+            advice={currentAdvice}
+            isFavorite={isFavorite}
+            onToggleFavorite={toggleFavorite}
+          />
+        )}
+      </div>
+
+      <button
+        onClick={fetchRandom}
+        disabled={loading}
+        className="w-full p-4 mt-8 bg-indigo-600 text-white font-bold text-lg rounded-xl shadow-xl hover:bg-indigo-700 transition duration-200 disabled:bg-indigo-300 flex items-center justify-center space-x-2"
+      >
+        {loading ? <Loader className="animate-spin" size={24} /> : <span> Dame Otro Consejo</span>}
+      </button>
+    </div>
+  );
+};
+
+// 3. Pestaña Buscar (Lista de elementos / Buscador)
+const SearchTab = ({ db, auth, userId, favorites, setNotification }) => {
+  const [searchTerm, setSearchTerm] = React.useState('');
+  const [results, setResults] = React.useState([]);
+  const [loading, setLoading] = React.useState(false);
+  const [viewDetail, setViewDetail] = React.useState(null);
+
+  const handleSearch = async (e) => {
+    e.preventDefault();
+    if (!searchTerm.trim()) return;
+
+    setLoading(true);
+    setResults([]);
+    try {
+      const newResults = await api.searchAdvice(searchTerm.trim());
+      setResults(newResults);
+      if (newResults.length === 0) {
+        setNotification({ message: 'No se encontraron consejos para tu búsqueda.', type: 'error' });
+      }
+    } catch (error) {
+      setNotification({ message: error.message, type: 'error' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Lógica de favoritos
+  const isFavorite = viewDetail ? favorites.some(fav => fav.id === viewDetail.id) : false;
+
+  const toggleFavorite = async () => {
+    if (!viewDetail.id || !db || !userId) {
+        setNotification({ message: 'Error: Servicios de la aplicación no listos.', type: 'error' });
+        return;
+    }
+    const favoritesRef = doc(db, 'artifacts', appId, 'users', userId, 'favorites', String(viewDetail.id));
+
+    try {
+      if (isFavorite) {
+        await deleteDoc(favoritesRef);
+        setNotification({ message: 'Consejo eliminado de favoritos.', type: 'success' });
+      } else {
+        await setDoc(favoritesRef, viewDetail);
+        setNotification({ message: 'Consejo añadido a favoritos.', type: 'success' });
+      }
+    } catch (error) {
+      setNotification({ message: `Error al actualizar favoritos: ${error.message}`, type: 'error' });
+      console.error(error);
+    }
+  };
+
+  if (viewDetail) {
+    return (
+      <div className="p-4 pt-8 h-full flex flex-col bg-gray-50">
+        <button
+          onClick={() => setViewDetail(null)}
+          className="flex items-center text-indigo-600 mb-4 hover:text-indigo-800 transition duration-150"
+        >
+          <CornerUpLeft size={20} className="mr-1" />
+          <span className="font-semibold">Volver a Resultados</span>
+        </button>
+        <h1 className="text-2xl font-bold text-gray-800 mb-4">Detalle del Consejo</h1>
+        <AdviceDetail
+          advice={viewDetail}
+          isFavorite={isFavorite}
+          onToggleFavorite={toggleFavorite}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="p-4 pt-8 h-full flex flex-col bg-gray-50">
+      <h1 className="text-3xl font-bold text-center text-indigo-700 mb-6">Buscar Consejos</h1>
+
+      <form onSubmit={handleSearch} className="flex space-x-2 mb-6">
+        <input
+          type="text"
+          value={searchTerm}
+          onChange={(e) => setSearchTerm(e.target.value)}
+          placeholder="Escribe una palabra clave (ej: life, money)..."
+          className="flex-grow p-3 border border-gray-300 rounded-xl focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition duration-150"
+        />
+        <button
+          type="submit"
+          disabled={loading || !searchTerm.trim()}
+          className="p-3 bg-indigo-600 text-white rounded-xl shadow-md hover:bg-indigo-700 disabled:bg-indigo-300 transition duration-150"
+        >
+          {loading ? <Loader size={24} className="animate-spin" /> : <Search size={24} />}
+        </button>
+      </form>
+
+      <div className="flex-grow overflow-y-auto space-y-3">
+        {loading && <p className="text-center text-gray-500">Cargando resultados...</p>}
+        {!loading && results.length === 0 && searchTerm.trim() && (
+          <p className="text-center text-gray-500">Intenta buscar algo como "love" o "happy".</p>
+        )}
+        {results.map((slip) => (
+          <div
+            key={slip.id}
+            onClick={() => setViewDetail(slip)}
+            className="p-4 bg-white rounded-xl shadow-md border-l-4 border-indigo-500 cursor-pointer hover:shadow-lg transition duration-150"
+          >
+            <p className="text-gray-800 truncate font-medium">"{slip.advice}"</p>
+            <p className="text-xs text-gray-400 mt-1">ID: {slip.id}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// 4. Pestaña Filtro (Original Function 1: Advice Length Filter)
+const FilterTab = ({ db, auth, userId, favorites, setNotification }) => {
+  const [searchTerm, setSearchTerm] = React.useState('life');
+  const [results, setResults] = React.useState([]);
+  const [loading, setLoading] = React.useState(false);
+  const [filter, setFilter] = React.useState('all'); // 'all', 'short', 'medium', 'long'
+
+  const handleSearch = async () => {
+    if (!searchTerm.trim()) return;
+    setLoading(true);
+    try {
+      const newResults = await api.searchAdvice(searchTerm.trim());
+      setResults(newResults);
+    } catch (error) {
+      setNotification({ message: error.message, type: 'error' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  React.useEffect(() => {
+    handleSearch(); // Carga inicial de ejemplo
+  }, []);
+
+  // Lógica del Filtro de Longitud (Original Function 1)
+  const filteredResults = React.useMemo(() => {
+    return results.filter(slip => {
+      const length = slip.advice.length;
+      if (filter === 'short') return length < 50;
+      if (filter === 'medium') return length >= 50 && length <= 100;
+      if (filter === 'long') return length > 100;
+      return true; // 'all'
+    });
+  }, [results, filter]);
+
+  const filterOptions = [
+    { value: 'all', label: 'Todos' },
+    { value: 'short', label: 'Cortos (< 50)' },
+    { value: 'medium', label: 'Medianos (50-100)' },
+    { value: 'long', label: 'Largos (> 100)' },
+  ];
+
+  return (
+    <div className="p-4 pt-8 h-full flex flex-col bg-gray-50">
+      <h1 className="text-3xl font-bold text-center text-indigo-700 mb-6">Filtro de Consejos (Original)</h1>
+
+      <div className="mb-6 bg-white p-4 rounded-xl shadow-lg">
+        <label className="block text-sm font-medium text-gray-700 mb-2">
+          Buscar palabra clave (actual: {searchTerm})
+        </label>
+        <div className='flex space-x-2'>
+            <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Palabra clave para filtrar"
+                className="flex-grow p-2 border border-gray-300 rounded-lg focus:border-indigo-500 transition duration-150"
+            />
+            <button
+                onClick={handleSearch}
+                className='p-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700'
+            >
+                <Search size={20} />
+            </button>
+        </div>
+
+        <label className="block text-sm font-medium text-gray-700 mt-4 mb-2">
+          Filtrar Resultados por Longitud
+        </label>
+        <div className="flex justify-between space-x-2">
+          {filterOptions.map(opt => (
+            <button
+              key={opt.value}
+              onClick={() => setFilter(opt.value)}
+              className={`flex-grow p-2 text-sm rounded-lg transition duration-200 ${
+                filter === opt.value
+                  ? 'bg-indigo-600 text-white shadow-md'
+                  : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+
+      <div className="flex-grow overflow-y-auto space-y-3">
+        {loading && <p className="text-center text-gray-500">Cargando resultados...</p>}
+        {!loading && filteredResults.length === 0 && (
+          <p className="text-center text-gray-500">No hay resultados que coincidan con el filtro.</p>
+        )}
+        {!loading && (
+             <p className="text-sm text-gray-500 mb-3">
+                Mostrando {filteredResults.length} de {results.length} resultados.
+             </p>
+        )}
+        {filteredResults.map((slip) => (
+          <div
+            key={slip.id}
+            className="p-4 bg-white rounded-xl shadow-sm border-l-4 border-green-500"
+          >
+            <p className="text-gray-800 font-medium text-sm">"{slip.advice}"</p>
+            <p className="text-xs text-gray-400 mt-1">Longitud: {slip.advice.length} | ID: {slip.id}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// 5. Pestaña Favoritos
+const FavoritesTab = ({ db, auth, userId, favorites, setNotification }) => {
+    const [viewDetail, setViewDetail] = React.useState(null);
+
+    // Lógica para quitar de favoritos
+    const removeFavorite = async (adviceId) => {
+        if (!db || !userId) {
+            setNotification({ message: 'Error: Servicios de la aplicación no listos.', type: 'error' });
+            return;
+        }
+
+        const favoritesRef = doc(db, 'artifacts', appId, 'users', userId, 'favorites', String(adviceId));
+
+        try {
+            await deleteDoc(favoritesRef);
+            setNotification({ message: 'Consejo eliminado de favoritos.', type: 'success' });
+            if(viewDetail && viewDetail.id === adviceId) {
+                setViewDetail(null); // Volver a la lista si se elimina el detalle
+            }
+        } catch (error) {
+            setNotification({ message: `Error al eliminar de favoritos: ${error.message}`, type: 'error' });
+            console.error(error);
+        }
+    };
+
+    if (viewDetail) {
+        return (
+          <div className="p-4 pt-8 h-full flex flex-col bg-gray-50">
+            <button
+              onClick={() => setViewDetail(null)}
+              className="flex items-center text-indigo-600 mb-4 hover:text-indigo-800 transition duration-150"
+            >
+              <CornerUpLeft size={20} className="mr-1" />
+              <span className="font-semibold">Volver a Favoritos</span>
+            </button>
+            <h1 className="text-2xl font-bold text-gray-800 mb-4">Consejo Favorito</h1>
+            <AdviceDetail
+              advice={viewDetail}
+              isFavorite={true}
+              onToggleFavorite={() => removeFavorite(viewDetail.id)} // Llama a la función de eliminar
+            />
+          </div>
+        );
+    }
+
+    return (
+        <div className="p-4 pt-8 h-full flex flex-col bg-gray-50">
+            <h1 className="text-3xl font-bold text-center text-indigo-700 mb-6">Mis Consejos Favoritos</h1>
+
+            <div className="flex-grow overflow-y-auto space-y-3">
+                {favorites.length === 0 ? (
+                    <div className="text-center p-6 bg-white rounded-xl shadow-lg mt-10">
+                        <Heart size={36} className="text-red-400 mx-auto mb-3" />
+                        <p className="text-gray-600">Aún no tienes consejos favoritos.</p>
+                        <p className="text-sm text-gray-400 mt-1">Añade algunos desde la pestaña "Aleatorio" o "Buscar".</p>
+                    </div>
+                ) : (
+                    favorites.map((slip) => (
+                        <div
+                            key={slip.id}
+                            onClick={() => setViewDetail(slip)}
+                            className="p-4 bg-white rounded-xl shadow-md border-l-4 border-red-500 cursor-pointer hover:shadow-lg transition duration-150"
+                        >
+                            <div className="flex justify-between items-center">
+                                <p className="text-gray-800 truncate font-medium flex-grow">"{slip.advice}"</p>
+                                <button
+                                    onClick={(e) => { e.stopPropagation(); removeFavorite(slip.id); }}
+                                    className="ml-4 text-red-500 hover:text-red-700 p-1 rounded-full bg-red-50 hover:bg-red-100 transition duration-150"
+                                    title="Quitar de Favoritos"
+                                >
+                                    <Star fill="red" size={18} />
+                                </button>
+                            </div>
+                            <p className="text-xs text-gray-400 mt-1">ID: {slip.id}</p>
+                        </div>
+                    ))
+                )}
+            </div>
+            <p className="mt-4 text-xs text-gray-500 text-center">
+                ID de Usuario: {userId}
+            </p>
+        </div>
+    );
+};
+
+
+// 6. Página Informativa
+const InfoTab = () => (
+    <div className="p-4 pt-8 h-full flex flex-col bg-gray-50 overflow-y-auto">
+      <h1 className="text-3xl font-bold text-center text-indigo-700 mb-6">Información de la App</h1>
+
+      <div className="space-y-6 text-gray-700 bg-white p-6 rounded-2xl shadow-xl">
+        <h2 className="text-xl font-semibold border-b pb-2 text-indigo-600">Proyecto API Individual</h2>
+
+        <section>
+          <h3 className="font-bold text-lg mb-1">API Utilizada:</h3>
+          <p className="text-indigo-500 font-mono break-all">adviceslip.com</p>
+          <p className="text-sm mt-1">API simple para obtener consejos aleatorios o buscar por palabra clave.</p>
+        </section>
+
+        <section>
+          <h3 className="font-bold text-lg mb-1">Funciones Originales (por falta de detalle):</h3>
+          <ul className="list-disc list-inside space-y-1 ml-4">
+            <li>**Filtro por Longitud:** Permite filtrar los resultados de búsqueda por la cantidad de caracteres del consejo (corto, medio, largo).</li>
+            <li>**Objeto Compartido/Copiar:** Un botón en cada vista de consejo para copiar el texto completo al portapapeles.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h3 className="font-bold text-lg mb-1">Estructura del Proyecto:</h3>
+          <p>
+            Esta aplicación simula una estructura móvil con una navegación de **5 pestañas** (Aleatorio, Buscar, Filtro, Favoritos, Info) y usa **Firestore** para la funcionalidad de favoritos.
+          </p>
+        </section>
+
+        <section>
+          <h3 className="font-bold text-lg mb-1">Autor:</h3>
+          <p>Daniel Felipe Latorre Caicedo</p>
+        </section>
+      </div>
+    </div>
+);
+
+// --- COMPONENTE PRINCIPAL DE LA APP ---
+
+const App = () => {
+  const [activeTab, setActiveTab] = React.useState('random');
+  const [notification, setNotification] = React.useState(null);
+
+  // Estados de Firebase
+  const [db, setDb] = React.useState(null);
+  const [auth, setAuth] = React.useState(null);
+  const [userId, setUserId] = React.useState(null);
+  const [isAuthReady, setIsAuthReady] = React.useState(false);
+  const [favorites, setFavorites] = React.useState([]);
+
+  // 1. Inicialización y Autenticación de Firebase
+  React.useEffect(() => {
+    try {
+      if (!Object.keys(firebaseConfig).length) {
+          console.warn("Firebase Configuración Vacía. Usando valores predeterminados. Los favoritos no funcionarán fuera del Canvas.");
+          setUserId(crypto.randomUUID());
+          setIsAuthReady(true);
+          return;
+      }
+      
+      const app = initializeApp(firebaseConfig);
+      const firestore = getFirestore(app);
+      const authInstance = getAuth(app);
+
+      setDb(firestore);
+      setAuth(authInstance);
+
+      // Manejar autenticación
+      const handleAuth = async () => {
+        try {
+          if (initialAuthToken) {
+            await signInWithCustomToken(authInstance, initialAuthToken);
+          } else {
+            await signInAnonymously(authInstance);
+          }
+        } catch (error) {
+          console.error('Error during Firebase sign-in (initial):', error);
+          try {
+             await signInAnonymously(authInstance);
+          } catch (anonError) {
+             console.error('Error during Anonymous sign-in (fallback):', anonError);
+          }
+        }
+      };
+
+      const unsubscribe = onAuthStateChanged(authInstance, (user) => {
+        if (user) {
+          setUserId(user.uid);
+        } else {
+          setUserId(crypto.randomUUID());
+        }
+        setIsAuthReady(true);
+      });
+
+      handleAuth();
+      return () => unsubscribe();
+
+    } catch (error) {
+      console.error('Error initializing Firebase:', error);
+      setIsAuthReady(true);
+      setNotification({ message: 'Error de inicialización de Firebase.', type: 'error' });
+    }
+  }, []);
+
+  // 2. Listener de Favoritos (Firestore)
+  React.useEffect(() => {
+    if (!db || !isAuthReady || !userId) return;
+
+    // Ruta de la colección: /artifacts/{appId}/users/{userId}/favorites
+    const favoritesCollectionRef = collection(db, 'artifacts', appId, 'users', userId, 'favorites');
+    const q = query(favoritesCollectionRef);
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+        const newFavorites = snapshot.docs.map(doc => ({ id: Number(doc.id), ...doc.data() }));
+        setFavorites(newFavorites);
+    }, (error) => {
+        console.error("Error fetching favorites:", error);
+        setNotification({ message: 'Error al cargar favoritos.', type: 'error' });
+    });
+
+    return () => unsubscribe();
+  }, [db, isAuthReady, userId]); // Depende de que db y auth estén listos
+
+  const renderContent = () => {
+    if (!isAuthReady) {
+        return (
+            <div className="flex flex-col items-center justify-center h-full bg-gray-100 p-4">
+                <Loader className="animate-spin text-indigo-500 mb-4" size={36} />
+                <p className="text-gray-600 font-semibold">Cargando servicios de la aplicación...</p>
+                <p className="text-sm text-gray-500 mt-1">Verificando autenticación de usuario...</p>
+            </div>
+        );
+    }
+
+    const commonProps = { db, auth, userId, favorites, setNotification };
+
+    switch (activeTab) {
+      case 'random':
+        return <RandomTab {...commonProps} />;
+      case 'search':
+        return <SearchTab {...commonProps} />;
+      case 'filter':
+        return <FilterTab {...commonProps} />;
+      case 'favorites':
+        return <FavoritesTab {...commonProps} />;
+      case 'info':
+        return <InfoTab />;
+      default:
+        return <RandomTab {...commonProps} />;
+    }
+  };
+
+  const navItems = [
+    { id: 'random', icon: Home, label: 'Aleatorio' },
+    { id: 'search', icon: Search, label: 'Buscar' },
+    { id: 'filter', icon: Filter, label: 'Filtro' },
+    { id: 'favorites', icon: Heart, label: 'Favoritos' },
+    { id: 'info', icon: Info, label: 'Info' },
+  ];
+
+  // El menú de navegación se considera la parte donde SÍ se permite HTML (regla adicional)
+  const BottomNav = () => (
+    <nav className="fixed bottom-0 left-0 right-0 h-16 bg-white border-t border-gray-200 shadow-2xl z-40 flex justify-around items-center rounded-t-xl">
+      {navItems.map((item) => (
+        <button
+          key={item.id}
+          onClick={() => setActiveTab(item.id)}
+          className={`flex flex-col items-center p-2 transition duration-200 ${
+            activeTab === item.id ? 'text-indigo-600' : 'text-gray-400 hover:text-indigo-400'
+          }`}
+        >
+          <item.icon size={24} />
+          <span className="text-xs mt-1 font-medium">{item.label}</span>
+        </button>
+      ))}
+    </nav>
+  );
+
+  return (
+    <div className="min-h-screen bg-gray-200 flex flex-col items-center justify-start font-sans">
+      <div className="w-full max-w-md h-screen bg-white shadow-2xl flex flex-col relative">
+        {/* Contenido de la Pantalla */}
+        <div className="flex-grow overflow-hidden pb-16">
+          {renderContent()}
+        </div>
+
+        {/* Notificación (Reemplaza alert) */}
+        <Notification
+          message={notification?.message}
+          type={notification?.type}
+          onClose={() => setNotification(null)}
+        />
+
+        {/* Barra de Navegación (Menú/5 Pestañas) */}
+        <BottomNav />
+      </div>
+    </div>
+  );
+};
+
+// Renderizar la aplicación en el DOM
+const container = document.getElementById('root');
+const root = ReactDOM.createRoot(container);
+root.render(<App />);
+</script>
+
+</body>
+</html>
